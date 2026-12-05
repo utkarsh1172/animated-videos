@@ -1,0 +1,15 @@
+fps: 30
+retries: 1
+timeout_seconds: 7200
+seed: 9384
+sd_steps: 14
+sd_width: 512
+sd_height: 320
+ltx_frames: 25
+ltx_width: 384
+ltx_height: 224
+qwen: qwen2.5:1.5b
+profiles:
+  Draft: [384, 216]
+  HD: [1280, 720]
+  FullHD: [1920, 1080]

@@ -1,0 +1,8 @@
+gradio==5.49.1
+faster-whisper==1.2.1
+imageio-ffmpeg==0.6.0
+psutil>=6
+pyyaml>=6
+requests>=2.32
+huggingface-hub<1
+av>=15,<17
