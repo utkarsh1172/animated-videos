@@ -1,0 +1,15 @@
+{
+  "title": "Monu and the paper windmill",
+  "style_id": "monu_storybook_v1",
+  "character_id": "monu_v1",
+  "duration_seconds": 10,
+  "aspect_ratio": "16:9",
+  "fps": 24,
+  "status": "draft_waiting_for_reference_and_character_approval",
+  "environment": "A hand-painted Indian village path with a wooden fence, textured walls, trees, leaves and grass in warm afternoon sunlight.",
+  "action": "Monu walks happily along the path holding a small paper windmill; his arms and legs move naturally. The windmill rotates, and trees and grass move gently in the breeze.",
+  "emotion": "A mischievous, happy smile; he blinks naturally and looks ahead.",
+  "camera": "The camera tracks smoothly beside Monu at child height with layered foreground and background depth.",
+  "dialogue": "",
+  "preset": "AFTERNOON"
+}

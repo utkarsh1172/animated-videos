@@ -1,0 +1,1 @@
+"""Monu animation studio backend."""

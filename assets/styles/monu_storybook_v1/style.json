@@ -1,0 +1,12 @@
+{
+  "id": "monu_storybook_v1",
+  "name": "Monu Storybook Universe",
+  "status": "brief_received_reference_missing",
+  "reference_images": [],
+  "medium": ["watercolor", "gouache", "fine pencil outlines", "organic paper grain"],
+  "atmosphere": "Warm, nostalgic and cinematic, with soft natural shadows and painted depth",
+  "palette": ["mustard yellow", "olive green", "terracotta", "soft teal", "cream", "natural brown"],
+  "camera": ["smooth lateral tracking", "gentle dolly", "cinematic close-up", "layered depth"],
+  "continuity": "Keep Monu, his clothing, painted texture and environment stable across frames.",
+  "avoid": ["glossy plastic 3D", "photorealism", "flat vector art", "fluffy hair", "oversaturation", "slideshow", "texture flicker", "unnatural movement", "watermarks", "logos"]
+}

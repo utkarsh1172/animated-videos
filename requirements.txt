@@ -1,8 +1,6 @@
-gradio==5.49.1
-faster-whisper==1.2.1
-imageio-ffmpeg==0.6.0
-psutil>=6
-pyyaml>=6
-requests>=2.32
-huggingface-hub<1
-av>=15,<17
+fastapi==0.115.12
+uvicorn==0.34.2
+httpx==0.28.1
+python-multipart==0.0.20
+python-dotenv==1.1.0
+pillow==11.2.1
