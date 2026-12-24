@@ -7,6 +7,8 @@ import math
 import os
 import shutil
 import uuid
+import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
 from decimal import Decimal, ROUND_DOWN
 from typing import Literal
@@ -19,14 +21,21 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .catalog import DEMO_PROJECT
+from .animation_library import SUPPORTED_ACTIONS, SUPPORTED_EXPRESSIONS
+from .animation_planner import generate_animation_plan
+from .animation_schema import AnimationPlan
 from .character_manifest import sync_monu_manifest
 from .database import ROOT, StudioDatabase
 from .gemini import generate_screenplay
 from .h3 import CONTENT_TYPES, MEDIA_LIMITS, H3Error, fingerprint
 from .jobs import dry_run, resume_job, start_job
-from .media import export_timeline, inspect_asset, subtitles_srt
+from .local_video import compile_local_visual_prompt
+from .local_renderer import LocalAnimationManager, find_godot
+from .local_voice import capabilities as voice_capabilities, synthesize as synthesize_local_voice
+from .media import export_timeline, inspect_asset, subtitles_srt, validate_generated_video
 from .ollama import generate_local_screenplay
 from .prompt_compiler import compile_prompt
+from .rig_assets import MAX_ARCHIVE, inspect_rig
 from .storybook_style import STYLE_ID
 
 load_dotenv(ROOT / ".env", override=False)
@@ -42,7 +51,7 @@ class CharacterEdit(BaseModel):
 
 
 class Approval(BaseModel):
-    sha256: str
+    sha256: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$")
 
 
 class ShotEdit(BaseModel):
@@ -53,6 +62,7 @@ class ShotEdit(BaseModel):
     emotion: str = Field(min_length=1, max_length=1000)
     camera: str = Field(min_length=1, max_length=1000)
     dialogue: str = Field(default="", max_length=1000)
+    narration: str = Field(default="", max_length=2000)
     preset: str = "MORNING"
     character_ids: list[str] = Field(default_factory=lambda: ["monu_v1"], min_length=1, max_length=8)
 
@@ -87,12 +97,14 @@ class ProjectInput(BaseModel):
     language: str = "Hindi"
     audience: str = "Family"
     ratio: str = "16:9"
+    fps: Literal[24, 30] = 24
     duration: int = Field(default=30, ge=4, le=900)
 
 
 class ExportInput(BaseModel):
     ratio: str = "16:9"
     dialogue_asset_id: str | None = None
+    use_shot_tracks: bool = False
 
 
 class StoryInput(BaseModel):
@@ -102,13 +114,14 @@ class StoryInput(BaseModel):
     language: str = "Hindi"
     audience: str = "Family"
     ratio: str = "16:9"
+    fps: Literal[24, 30] = 24
     duration: int = Field(default=30, ge=4, le=900)
     confirm_text_submission: bool = False
 
 
 class LocalStoryInput(StoryInput):
     duration: int = Field(default=30, ge=4, le=120)
-    local_model: Literal["qwen2.5:3b", "qwen2.5:7b", "llama3.2:3b", "llama3.2:1b"] = "qwen2.5:3b"
+    local_model: Literal["qwen2.5:1.5b", "qwen2.5:3b", "qwen2.5:7b", "llama3.2:3b", "llama3.2:1b"] = "qwen2.5:1.5b"
 
 
 class MoveShot(BaseModel):
@@ -130,10 +143,50 @@ class ContinuityNote(BaseModel):
     entry: str = Field(min_length=1, max_length=2000)
 
 
+class AnimationPlanInput(BaseModel):
+    source_revision: str = Field(min_length=64, max_length=64)
+    plan: AnimationPlan
+
+
+class AnimationPlanRequest(BaseModel):
+    model: Literal["qwen2.5:1.5b", "qwen2.5:3b", "qwen2.5:7b", "llama3.2:3b", "llama3.2:1b"] = "qwen2.5:1.5b"
+
+
+class LocalRenderInput(BaseModel):
+    rig_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    environment_asset_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    quality: Literal["preview", "final"] = "preview"
+    environment_layers: dict[Literal["leaves", "grass", "clouds"], str] = Field(default_factory=dict)
+    allow_large_working_space: bool = False
+
+
+class ShotAudioInput(BaseModel):
+    asset_id: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+    role: Literal["narration", "dialogue", "effect", "music"]
+    start_offset: float = Field(default=0, ge=0, le=15, allow_inf_nan=False)
+
+
+class LocalVoiceInput(BaseModel):
+    role: Literal["narration", "dialogue"] = "narration"
+    voice: Literal["hf_alpha", "hm_omega"] = "hf_alpha"
+    speed: float = Field(default=1.0, ge=0.7, le=1.3, allow_inf_nan=False)
+
+
 def create_app(database: StudioDatabase | None = None) -> FastAPI:
     db = database or StudioDatabase()
-    app = FastAPI(title="Monu AI Animation Studio")
+    local_manager = LocalAnimationManager(db, ROOT)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        local_manager.start()
+        try:
+            yield
+        finally:
+            local_manager.close()
+
+    app = FastAPI(title="Monu AI Animation Studio", lifespan=lifespan)
     app.state.db = db
+    app.state.local_manager = local_manager
     origins = {"http://127.0.0.1:5173", "http://localhost:5173",
                "http://127.0.0.1:8000", "http://localhost:8000"}
     app.add_middleware(CORSMiddleware, allow_origins=list(origins), allow_methods=["GET", "POST", "PUT"],
@@ -174,7 +227,7 @@ def create_app(database: StudioDatabase | None = None) -> FastAPI:
     def create_project(body: ProjectInput):
         if body.ratio not in {"16:9", "9:16"}:
             raise ValueError("Choose landscape 16:9 or portrait 9:16.")
-        data = {**DEMO_PROJECT, **body.model_dump(exclude={"duration"}), "style_id": STYLE_ID, "fps": 24,
+        data = {**DEMO_PROJECT, **body.model_dump(exclude={"duration"}), "style_id": STYLE_ID, "fps": body.fps,
                 "synopsis": "", "continuity": "Use the approved character and environment references."}
         count = math.ceil(body.duration / 10)
         base, remainder = divmod(body.duration, count)
@@ -192,7 +245,7 @@ def create_app(database: StudioDatabase | None = None) -> FastAPI:
         story = generate_screenplay({**body.model_dump(), "series_notes": db.notes()})
         data = {**DEMO_PROJECT, **body.model_dump(exclude={"duration", "confirm_text_submission"}),
                 "title": story["title"], "synopsis": story["synopsis"], "continuity": story["continuity"],
-                "next_episode_hook": story["next_episode_hook"], "style_id": STYLE_ID, "fps": 24}
+                "next_episode_hook": story["next_episode_hook"], "style_id": STYLE_ID, "fps": body.fps}
         return db.create_project(data, story["shots"])
 
     @app.post("/api/stories/generate-local")
@@ -202,8 +255,9 @@ def create_app(database: StudioDatabase | None = None) -> FastAPI:
         story = generate_local_screenplay({**body.model_dump(), "series_notes": db.notes()}, body.local_model)
         data = {**DEMO_PROJECT, **body.model_dump(exclude={"duration", "confirm_text_submission", "local_model"}),
                 "title": story["title"], "synopsis": story["synopsis"], "continuity": story["continuity"],
-                "next_episode_hook": story["next_episode_hook"], "style_id": STYLE_ID, "fps": 24,
-                "story_provider": "ollama", "story_model": body.local_model}
+                "next_episode_hook": story["next_episode_hook"], "style_id": STYLE_ID, "fps": body.fps,
+                "story_provider": "ollama", "story_model": body.local_model,
+                "language_warnings": story.get("language_warnings", [])}
         return db.create_project(data, story["shots"])
 
     @app.put("/api/projects/{project_id}/shots/{shot_id}")
@@ -228,9 +282,147 @@ def create_app(database: StudioDatabase | None = None) -> FastAPI:
     def select_take(project_id: str, shot_id: str, body: SelectTake):
         return db.select_take(project_id, shot_id, body.job_id)
 
+    @app.get("/api/local-animation/capabilities")
+    def animation_capabilities():
+        godot_path = find_godot(ROOT)
+        return {"supported_actions": list(SUPPORTED_ACTIONS), "supported_expressions": list(SUPPORTED_EXPRESSIONS),
+                "godot_detected": bool(godot_path), "renderer_connected": bool(godot_path),
+                "character_approved": bool(db.character("monu_v1")["approved_sha256"]),
+                "limitations": ["Experimental 2D cutout animation", "Sparrow needs separate approved artwork", "Lip sync is approximate",
+                                "Moving scenery needs separate approved artwork", "Review foot placement and motion"],
+                "free_disk_gib": round(shutil.disk_usage(ROOT).free / 2**30, 1)}
+
+    @app.get("/api/local-animation/rig-format")
+    def rig_format():
+        path = Path(__file__).resolve().parent.parent / "local_renderer/RIG_FORMAT.md"
+        return Response(path.read_text(encoding="utf-8"), media_type="text/plain; charset=utf-8")
+
+    @app.get("/api/local-voice/capabilities")
+    def local_voice_capabilities():
+        return voice_capabilities(ROOT)
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/local-voice")
+    def generate_local_voice(project_id: str, shot_id: str, body: LocalVoiceInput):
+        return synthesize_local_voice(db, ROOT, project_id, shot_id, body.role, body.voice, body.speed)
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/local-render/check")
+    def check_local_render(project_id: str, shot_id: str, body: LocalRenderInput):
+        request = local_manager.preflight(project_id, shot_id, body.rig_id, body.environment_asset_id, body.quality,
+                                          environment_layer_ids=body.environment_layers)
+        return {"width": request["width"], "height": request["height"], "fps": request["fps"],
+                "estimated_working_bytes": request["estimated_working_bytes"], "submitted": False}
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/local-render")
+    def start_local_render(project_id: str, shot_id: str, body: LocalRenderInput):
+        return local_manager.submit(project_id, shot_id, body.rig_id, body.environment_asset_id, body.quality,
+                                    body.allow_large_working_space, body.environment_layers)
+
+    @app.post("/api/local-render-jobs/{job_id}/cancel")
+    def cancel_local_render(job_id: str):
+        return local_manager.cancel(job_id)
+
+    @app.post("/api/local-render-jobs/{job_id}/retry")
+    def retry_local_render(job_id: str):
+        return local_manager.retry(job_id)
+
+    @app.post("/api/local-render-jobs/{job_id}/pause")
+    def pause_local_render(job_id: str):
+        return local_manager.pause(job_id)
+
+    @app.post("/api/local-render-jobs/{job_id}/resume")
+    def resume_local_render(job_id: str):
+        return local_manager.resume(job_id)
+
+    @app.get("/api/projects/{project_id}/shots/{shot_id}/animation-plan")
+    def get_animation_plan(project_id: str, shot_id: str):
+        return db.animation_plan(project_id, shot_id)
+
+    @app.put("/api/projects/{project_id}/shots/{shot_id}/animation-plan")
+    def save_animation_plan(project_id: str, shot_id: str, body: AnimationPlanInput):
+        return db.save_animation_plan(project_id, shot_id, body.source_revision, body.plan.model_dump(mode="json"))
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/animation-plan/generate")
+    def make_animation_plan(project_id: str, shot_id: str, body: AnimationPlanRequest):
+        project = db.project(project_id)
+        shot = next((s for s in project["shots"] if s["id"] == shot_id), None)
+        if not shot:
+            raise KeyError("Shot not found.")
+        result = generate_animation_plan(shot, body.model)
+        # Return a reviewable draft without replacing an existing user-edited plan.
+        return {"plan": result["plan"], "source_revision": shot["revision"], "stale": False,
+                "draft": True, "repaired": result["repaired"], "timing_note": result["timing_note"]}
+
+    @app.get("/api/projects/{project_id}/shots/{shot_id}/local-plan")
+    def local_plan(project_id: str, shot_id: str):
+        project = db.project(project_id)
+        shot = next((s for s in project["shots"] if s["id"] == shot_id), None)
+        if not shot:
+            raise KeyError("Shot not found.")
+        supporting = [db.character(identity) for identity in shot.get("character_ids", []) if identity != "monu_v1"]
+        return {**compile_local_visual_prompt(shot, db.character("monu_v1"), supporting),
+                "duration": shot["duration"], "source_revision": shot["revision"],
+                "engine_connected": bool(find_godot(ROOT))}
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/import-local-video")
+    async def import_local_video(project_id: str, shot_id: str, file: UploadFile = File(...),
+                                 environment_asset_id: str = Form(...), source_revision: str = Form(...)):
+        project = db.project(project_id)
+        shot = next((s for s in project["shots"] if s["id"] == shot_id), None)
+        if not shot:
+            raise KeyError("Shot not found.")
+        if shot["revision"] != source_revision:
+            raise ValueError("The shot changed; review the local plan again.")
+        supporting = [identity for identity in shot.get("character_ids", []) if identity != "monu_v1"]
+        db.approved_series_references("monu_v1", environment_asset_id, supporting)
+        if Path(file.filename or "").suffix.lower() != ".mp4":
+            raise ValueError("Choose a silent MP4 video.")
+        folder = ROOT / "outputs" / project_id / "clips"
+        folder.mkdir(parents=True, exist_ok=True)
+        name = uuid.uuid4().hex
+        temporary = folder / f".{name}.part.mp4"
+        destination = folder / f"{name}.mp4"
+        size = 0
+        try:
+            with temporary.open("wb") as out:
+                while chunk := await file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > 250_000_000 or shutil.disk_usage(folder).free < len(chunk) + 2**30:
+                        raise ValueError("File is too large or there is insufficient free disk space.")
+                    out.write(chunk)
+            validate_generated_video(temporary, int(shot["duration"]), full_decode=True)
+            references = db.approved_series_references("monu_v1", environment_asset_id, supporting)
+            temporary.replace(destination)
+            return db.import_local_clip(project_id, shot_id, source_revision, destination, references)
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+        finally:
+            temporary.unlink(missing_ok=True)
+            await file.close()
+
     @app.get("/api/series/monu/continuity")
     def series_notes():
         return db.notes()
+
+    @app.get("/api/projects/{project_id}/audio-tracks")
+    def list_shot_audio(project_id: str):
+        return db.shot_audio(project_id)
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/audio-tracks")
+    def assign_shot_audio(project_id: str, shot_id: str, body: ShotAudioInput):
+        asset = db.asset(body.asset_id)
+        if asset["kind"] != "audio" or asset["purpose"] != "dialogue":
+            raise ValueError("Choose an uploaded narration or dialogue recording.")
+        path = Path(asset["path"]).resolve()
+        if not path.is_relative_to((ROOT / "uploads").resolve()):
+            raise ValueError("The recording is outside the local uploads folder.")
+        db._require_unchanged(asset)
+        info = inspect_asset(path, "dialogue")
+        return db.set_shot_audio(project_id, shot_id, body.asset_id, body.role, body.start_offset, info["duration_seconds"])
+
+    @app.post("/api/projects/{project_id}/audio-tracks/{track_id}/remove")
+    def remove_shot_audio(project_id: str, track_id: str):
+        return db.remove_shot_audio(project_id, track_id)
 
     @app.post("/api/series/monu/continuity")
     def add_series_note(body: ContinuityNote):
@@ -266,14 +458,72 @@ def create_app(database: StudioDatabase | None = None) -> FastAPI:
     def assets():
         return db.assets()
 
+    @app.get("/api/characters/{character_id}/rigs")
+    def character_rigs(character_id: str):
+        db.character(character_id)
+        return db.character_rigs(character_id)
+
+    @app.post("/api/characters/{character_id}/rigs")
+    async def upload_character_rig(character_id: str, file: UploadFile = File(...)):
+        character = db.character(character_id)
+        if character_id != "monu_v1" or not character["approved_sha256"]:
+            raise ValueError("Approve Monu's character sheet before importing a layered rig.")
+        if Path(file.filename or "").suffix.lower() != ".zip":
+            raise ValueError("Choose a ZIP containing a rig manifest and transparent PNG layers.")
+        folder = ROOT / "uploads" / "rigs"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / (uuid.uuid4().hex + ".zip")
+        size = 0
+        try:
+            with path.open("xb") as out:
+                while chunk := await file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > MAX_ARCHIVE or shutil.disk_usage(folder).free < len(chunk) + 2**30:
+                        raise ValueError("Rig ZIP is too large or there is insufficient free disk space.")
+                    out.write(chunk)
+            manifest, _ = inspect_rig(path)
+            return db.add_character_rig(character_id, Path(file.filename or "rig.zip").name, path, manifest)
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        finally:
+            await file.close()
+
+    @app.get("/api/rigs/{rig_id}/preview")
+    def character_rig_preview(rig_id: str):
+        rig = db.character_rig(rig_id)
+        db._require_unchanged(rig)
+        _, preview = inspect_rig(Path(rig["path"]), make_preview=True)
+        return Response(content=preview, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/rigs/{rig_id}/layers/{layer_name}")
+    def character_rig_layer(rig_id: str, layer_name: str):
+        rig = db.character_rig(rig_id)
+        db._require_unchanged(rig)
+        manifest = rig["manifest"]
+        if layer_name not in manifest["layers"]:
+            raise HTTPException(404, "Rig layer not found.")
+        with zipfile.ZipFile(rig["path"]) as archive:
+            data = archive.read(manifest["layers"][layer_name]["file"])
+        return Response(content=data, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/rigs/{rig_id}/approve")
+    def approve_character_rig(rig_id: str, body: Approval):
+        rig = db.character_rig(rig_id)
+        db._require_unchanged(rig, body.sha256)
+        inspect_rig(Path(rig["path"]))
+        return db.approve_character_rig(rig_id, body.sha256)
+
     @app.post("/api/assets")
     async def upload_asset(file: UploadFile = File(...), purpose: str = Form(...)):
-        if purpose not in {"character", "environment", "reference", "dialogue"}:
+        if purpose not in {"character", "environment", "sprite", "reference", "dialogue"}:
             raise ValueError("Choose a supported asset purpose.")
         suffix = Path(file.filename or "").suffix.lower()
         kind = CONTENT_TYPES.get(suffix, (None, None))[0]
         if not kind:
             raise ValueError("Unsupported asset format.")
+        if purpose == "sprite" and (suffix != ".png" or kind != "image"):
+            raise ValueError("Supporting animation artwork must be a transparent PNG.")
         folder = ROOT / "uploads"
         folder.mkdir(exist_ok=True)
         path = folder / (uuid.uuid4().hex + suffix)
@@ -390,19 +640,45 @@ def create_app(database: StudioDatabase | None = None) -> FastAPI:
                 raise ValueError("Review each selected clip's identity and motion before export.")
             clips.append((path, int(shot["duration"])))
         dialogue = None
+        if body.use_shot_tracks and body.dialogue_asset_id:
+            raise ValueError("Choose either shot recordings or one complete dialogue track.")
         if body.dialogue_asset_id:
             asset = db.asset(body.dialogue_asset_id)
             if asset["kind"] != "audio" or asset["purpose"] != "dialogue":
                 raise ValueError("Choose an uploaded dialogue audio asset.")
             db._require_unchanged(asset)
             dialogue = Path(asset["path"])
+        tracks = []
+        if body.use_shot_tracks:
+            stored = db.shot_audio(project_id)
+            if not stored:
+                raise ValueError("Add narration or dialogue recordings to shots in Timeline first.")
+            shot_positions = {}
+            position = 0.0
+            for shot in project["shots"]:
+                shot_positions[shot["id"]] = (position, shot["duration"])
+                position += shot["duration"]
+            for track in stored:
+                if track["stale"]:
+                    raise ValueError("A shot changed since audio was assigned. Review and attach its recording again.")
+                asset = db.asset(track["asset_id"])
+                db._require_unchanged(asset, track["asset_sha256"])
+                path = Path(asset["path"]).resolve()
+                if not path.is_relative_to((ROOT / "uploads").resolve()):
+                    raise ValueError("A recording is outside the local uploads folder.")
+                current = inspect_asset(path, "dialogue")
+                start, duration = shot_positions[track["shot_id"]]
+                if track["start_offset"] + current["duration_seconds"] > duration + 0.001:
+                    raise ValueError("A recording is longer than its shot. Review its timing.")
+                tracks.append((path, start + track["start_offset"]))
         name = uuid.uuid4().hex + ".mp4"
-        result = export_timeline(clips, ROOT / "outputs" / project_id / "exports" / name, body.ratio, dialogue)
+        result = export_timeline(clips, ROOT / "outputs" / project_id / "exports" / name, body.ratio, dialogue,
+                                 shot_tracks=tracks, fps=int(project.get("fps", 24)))
         return {**result, "url": f"/api/exports/{project_id}/{name}"}
 
     @app.get("/api/projects/{project_id}/subtitles.srt")
     def subtitles(project_id: str):
-        text = subtitles_srt(db.project(project_id)["shots"])
+        text = subtitles_srt(db.project(project_id)["shots"], db.shot_audio(project_id))
         return Response(text, media_type="application/x-subrip; charset=utf-8",
                         headers={"Content-Disposition": 'attachment; filename="monu-dialogue-draft.srt"'})
 

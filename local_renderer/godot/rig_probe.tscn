@@ -1,0 +1,6 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource path="res://rig_probe.gd" type="Script" id="1"]
+
+[node name="RigProbe" type="Node2D"]
+script = ExtResource("1")

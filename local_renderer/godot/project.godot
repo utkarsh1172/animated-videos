@@ -1,0 +1,17 @@
+; Monu's offline test renderer. No network or audio generation is configured.
+config_version=5
+
+[application]
+config/name="Monu Local Renderer"
+run/main_scene="res://probe.tscn"
+
+[display]
+window/size/viewport_width=320
+window/size/viewport_height=180
+window/size/window_width_override=320
+window/size/window_height_override=180
+
+[rendering]
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+environment/defaults/default_clear_color=Color(0.94, 0.92, 0.84, 1)

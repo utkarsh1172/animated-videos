@@ -3,12 +3,20 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from backend.media import export_timeline, probe
+from backend.media import export_timeline, probe, validate_generated_video
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg and FFprobe required")
 class ExportTests(unittest.TestCase):
+    def test_silent_video_validation_rejects_audio_stream(self):
+        metadata = {"streams": [{"codec_type": "video", "width": 320, "height": 180}, {"codec_type": "audio"}],
+                    "format": {"duration": "10"}}
+        with patch("backend.media.probe", return_value=metadata):
+            with self.assertRaisesRegex(ValueError, "unexpected audio"):
+                validate_generated_video(Path("placeholder.mp4"), 10)
+
     def test_silent_shots_export_at_24fps(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

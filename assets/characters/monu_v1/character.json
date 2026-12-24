@@ -6,10 +6,10 @@
   "appearance": {
     "age": "9",
     "nationality": "Indian",
-    "hair": "Sharp, side-swept black spiky hair; not fluffy or curly",
-    "eyes": "Large and brown",
+    "hair": "Sharp, side-swept black spiky hair with short tapered sides; not fluffy or curly",
+    "eyes": "Large and expressive dark brown",
     "complexion": "Warm, medium-deep brown",
-    "face": "Cute and expressive, with rounded cheeks and a mischievous smile",
+    "face": "Cute and expressive, with rounded cheeks and a mischievous smile with a dimple",
     "proportions": "Storybook character proportions; final proportions pending reference review",
     "style": "Hand-painted watercolor and gouache storybook illustration",
     "style_id": "monu_storybook_v1"
@@ -18,7 +18,8 @@
   "palette": {
     "t_shirt": "oversized mustard yellow",
     "shorts": "teal blue",
-    "sneakers": "orange"
+    "sneakers": "orange and white",
+    "wristband": "turquoise"
   },
   "reference_images": [],
   "reference_sheet": null

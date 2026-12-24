@@ -79,6 +79,11 @@ class StudioApiTests(unittest.TestCase):
         self.assertEqual(len(shots), 48)
         self.assertEqual(sum(shot["duration"] for shot in shots), 480)
 
+    def test_project_can_use_30_fps(self):
+        result = self.client.post("/api/projects", json={"title": "Test", "idea": "A walk", "fps": 30})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["fps"], 30)
+
 
 if __name__ == "__main__":
     unittest.main()

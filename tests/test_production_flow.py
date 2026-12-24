@@ -98,6 +98,49 @@ class MockProductionFlowTests(unittest.TestCase):
         self.assertIn("00:00:10,000 --> 00:00:15,000", text)
         self.assertIn("अरे! इसके अंदर क्या है?", text)
 
+    def test_import_local_clip_without_paid_provider(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            upload = root / "uploads"
+            upload.mkdir()
+            for name in ("character.png", "environment.png"):
+                Image.new("RGB", (256, 256), "#b98b59").save(upload / name)
+            sample = root / "synthetic-silent.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                            "testsrc2=s=320x180:r=24:d=10", "-an", "-c:v", "libx264",
+                            "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(sample)], check=True)
+            db = StudioDatabase(root / "db.sqlite3")
+            char = db.add_asset("character", "image", "character", upload / "character.png")
+            env = db.add_asset("environment", "image", "environment", upload / "environment.png")
+            db.set_character_reference("monu_v1", char["id"])
+            shot = db.project("storybook_test")["shots"][0]
+            endpoint = "/api/projects/storybook_test/shots/storybook_test_1/import-local-video"
+            form = {"environment_asset_id": env["id"], "source_revision": shot["revision"]}
+            def upload_clip(client, fields):
+                return client.post(endpoint, data=fields, files={"file": ("local.mp4", sample.read_bytes(), "video/mp4")})
+            with patch.object(api, "ROOT", root), patch.object(jobs, "MiniMaxH3Provider", side_effect=AssertionError("No paid provider")):
+                client = TestClient(api.create_app(db))
+                self.assertEqual(upload_clip(client, form).status_code, 400)
+                db.approve_character("monu_v1", char["sha256"])
+                db.approve_asset(env["id"], env["sha256"])
+                plan = client.get("/api/projects/storybook_test/shots/storybook_test_1/local-plan")
+                self.assertEqual(plan.status_code, 200, plan.text)
+                self.assertIn("monu_storybook_v1", plan.json()["prompt"])
+                self.assertFalse(plan.json()["engine_connected"])
+                self.assertEqual(upload_clip(client, {**form, "source_revision": "stale"}).status_code, 400)
+                imported = upload_clip(client, form)
+                self.assertEqual(imported.status_code, 200, imported.text)
+                job = imported.json()
+                self.assertEqual(job["request"]["provider"], "local_import")
+                self.assertEqual(job["estimated_cents"], 0)
+                self.assertEqual(db.project("storybook_test")["shots"][0]["selected_job_id"], job["id"])
+                self.assertEqual(client.get(f"/api/jobs/{job['id']}/video").status_code, 200)
+                self.assertEqual(client.post("/api/projects/storybook_test/export", json={"ratio": "16:9"}).status_code, 400)
+                self.assertEqual(client.post(f"/api/jobs/{job['id']}/review", json={"identity_checked": True, "motion_checked": True}).status_code, 200)
+                export = client.post("/api/projects/storybook_test/export", json={"ratio": "16:9"})
+                self.assertEqual(export.status_code, 200, export.text)
+                client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

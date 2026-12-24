@@ -73,6 +73,19 @@ class OllamaProviderTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Start the local Ollama app"):
                 generate_local_screenplay({"duration": 10}, "qwen2.5:3b", client)
 
+    def test_warns_when_hindi_draft_is_in_english_and_clears_none_dialogue(self):
+        result = screenplay(1)
+        result["synopsis"] = "Monu meets a friend."
+        result["shots"][0]["dialogue"] = "None"
+        def handler(request):
+            if request.url.path == "/api/tags":
+                return httpx.Response(200, json={"models": [{"name": "qwen2.5:1.5b", "details": {"format": "gguf"}}]})
+            return httpx.Response(200, json={"message": {"content": json.dumps(result)}})
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            draft = generate_local_screenplay({"duration": 10, "language": "Hindi"}, "qwen2.5:1.5b", client)
+        self.assertTrue(draft["language_warnings"])
+        self.assertEqual(draft["shots"][0]["dialogue"], "")
+
     def test_local_api_saves_screenplay_without_gemini(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -90,6 +103,9 @@ class OllamaProviderTests(unittest.TestCase):
                 self.assertEqual(response.json()["story_provider"], "ollama")
                 self.assertEqual(sum(s["duration"] for s in response.json()["shots"]), 11)
                 self.assertEqual(local.call_args.args[1], "llama3.2:3b")
+                second = client.post("/api/stories/generate-local", json={"title": "Walk", "idea": "village", "duration": 11})
+                self.assertEqual(second.status_code, 200, second.text)
+                self.assertEqual(local.call_args.args[1], "qwen2.5:1.5b")
                 client.close()
 
     def test_gemini_still_accepts_valid_screenplay(self):

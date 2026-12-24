@@ -4,7 +4,11 @@ export async function api(path, options = {}) {
   const response = await fetch(`/api${path}`, { ...options, headers });
   let body;
   try { body = await response.json(); } catch { body = {}; }
-  if (!response.ok) throw new Error(typeof body.detail === 'string' ? body.detail : 'The request could not be completed.');
+  if (!response.ok) {
+    const detail = typeof body.detail === 'string' ? body.detail : Array.isArray(body.detail)
+      ? body.detail.map(item => item.msg).filter(Boolean).join('; ') : '';
+    throw new Error(detail || 'The request could not be completed.');
+  }
   return body;
 }
 

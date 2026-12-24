@@ -18,7 +18,7 @@ def load_monu_character():
         f"{appearance['face']}, {appearance['eyes']} eyes, {appearance['hair']}, "
         f"and a {appearance['complexion']} complexion. He wears an "
         f"{palette['t_shirt']} T-shirt, {palette['shorts']} shorts and "
-        f"{palette['sneakers']} sneakers."
+        f"{palette['sneakers']} sneakers and a {palette['wristband']} wristband."
     )
     return {
         "id": data["id"], "name": data["name"], "description": description,
@@ -87,5 +87,32 @@ DEMO_SHOTS = [
         "dialogue": "अरे! इसके अंदर क्या है?",
         "preset": "MORNING",
     },
+]
+
+BIRD_PROJECT = {
+    "title": "मोनू और नन्ही चिड़िया",
+    "idea": "Monu finds a thirsty sparrow and helps it with water.",
+    "genre": "Kindness", "language": "Hindi", "audience": "Family",
+    "style_id": STYLE_ID, "ratio": "16:9", "fps": 24,
+    "continuity": "Use the approved Monu and painted village references.",
+    "status": "draft_waiting_for_approved_art_and_local_renderer",
+}
+
+BIRD_SHOTS = [
+    {"title": "A thirsty sparrow", "duration": 10,
+     "environment": "A hand-painted Indian village path, trees and warm morning light.",
+     "action": "Monu walks along the path and discovers a thirsty sparrow.",
+     "emotion": "His cheerful expression changes to concern.", "camera": "A gentle side tracking shot ends in a medium close-up.",
+     "dialogue": "", "narration": "एक सुबह मोनू को रास्ते में एक प्यासी नन्ही चिड़िया दिखी।", "preset": "MORNING", "character_ids": ["monu_v1"]},
+    {"title": "A bowl of water", "duration": 10,
+     "environment": "The same village path, with a cup and shallow earthen bowl.",
+     "action": "Monu crouches, lifts a small cup and pours water into the earthen bowl.",
+     "emotion": "Gentle and caring.", "camera": "A medium shot keeps his hands and the bowl visible.",
+     "dialogue": "", "narration": "उसने प्यार से एक कटोरी में पानी रखा।", "preset": "MORNING", "character_ids": ["monu_v1"]},
+    {"title": "A little kindness", "duration": 10,
+     "environment": "The same village path and nearby tree in morning light.",
+     "action": "The sparrow drinks and flies toward a tree; Monu stands, smiles and waves.",
+     "emotion": "Relief and happiness.", "camera": "A gentle wide shot follows the sparrow toward the tree.",
+     "dialogue": "", "narration": "चिड़िया ने पानी पिया और खुशी से उड़ गई। मोनू मुस्कुराया—छोटी सी मदद, बड़ी सी खुशी!", "preset": "HAPPY", "character_ids": ["monu_v1"]},
 ]
 

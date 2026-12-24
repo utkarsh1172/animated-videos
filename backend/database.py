@@ -10,7 +10,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from .catalog import CHARACTERS, DEMO_PROJECT, DEMO_SHOTS, load_storybook_test_shot
+from .catalog import BIRD_PROJECT, BIRD_SHOTS, CHARACTERS, DEMO_PROJECT, DEMO_SHOTS, load_storybook_test_shot
+from .animation_schema import AnimationPlan
 from .h3 import fingerprint
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -95,16 +96,38 @@ class StudioDatabase:
                     job_id TEXT PRIMARY KEY REFERENCES jobs(id), clip_sha256 TEXT NOT NULL,
                     notes TEXT NOT NULL, reviewed_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS animation_plans (
+                    shot_id TEXT PRIMARY KEY REFERENCES shots(id), project_id TEXT NOT NULL REFERENCES projects(id),
+                    source_revision TEXT NOT NULL, data_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS character_rigs (
+                    id TEXT PRIMARY KEY, character_id TEXT NOT NULL REFERENCES characters(id),
+                    name TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
+                    reference_sha256 TEXT NOT NULL, approved_sha256 TEXT, manifest_json TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS shot_audio (
+                    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+                    shot_id TEXT NOT NULL REFERENCES shots(id), asset_id TEXT NOT NULL REFERENCES assets(id),
+                    role TEXT NOT NULL, start_offset REAL NOT NULL, duration REAL NOT NULL,
+                    source_revision TEXT NOT NULL, asset_sha256 TEXT NOT NULL,
+                    created_at INTEGER NOT NULL, UNIQUE(shot_id,role)
+                );
             """)
             for char in CHARACTERS:
                 db.execute("INSERT OR IGNORE INTO characters(id,name,description,personality) VALUES (?,?,?,?)",
                            (char["id"], char["name"], char["description"], char["personality"]))
+            monu = CHARACTERS[0]
+            # Monu's identity is managed by the draft manifest. Never rewrite a reviewed identity.
+            db.execute("UPDATE characters SET description=?,personality=? WHERE id=? AND approved_sha256 IS NULL",
+                       (monu["description"], monu["personality"], monu["id"]))
             self._seed_project(db, "demo_mystery_box", DEMO_PROJECT, DEMO_SHOTS)
             windmill = {"title": "Monu and the paper windmill", "idea": "A short animation test.",
                         "genre": "Adventure", "language": "Hindi", "audience": "Family",
                         "style_id": "monu_storybook_v1", "ratio": "16:9", "fps": 24,
                         "continuity": "Use the approved Monu and environment references."}
             self._seed_project(db, "storybook_test", windmill, [load_storybook_test_shot()])
+            self._seed_project(db, "monu_bird_pilot_v2", BIRD_PROJECT, BIRD_SHOTS)
 
     def _seed_project(self, db, project_id, data, shots):
         inserted = db.execute("INSERT OR IGNORE INTO projects VALUES (?,?,?,?)",
@@ -175,7 +198,7 @@ class StudioDatabase:
 
     def add_asset(self, name, kind, purpose, path, metadata=None):
         path = Path(path).resolve(strict=True)
-        if kind not in {"image", "video", "audio"} or purpose not in {"character", "environment", "reference", "dialogue"}:
+        if kind not in {"image", "video", "audio"} or purpose not in {"character", "environment", "sprite", "reference", "dialogue"}:
             raise ValueError("Unsupported asset type or purpose.")
         asset_id = uuid.uuid4().hex
         digest = fingerprint(path)
@@ -207,6 +230,99 @@ class StudioDatabase:
         with self.connect() as db:
             db.execute("UPDATE assets SET approved=1 WHERE id=?", (asset_id,))
 
+    def add_character_rig(self, character_id, name, path, manifest):
+        character = self.character(character_id)
+        if character_id != "monu_v1" or not character["asset_id"] or not character["approved_sha256"]:
+            raise ValueError("Approve Monu's character sheet before importing a rig.")
+        self._require_unchanged(self.asset(character["asset_id"]), character["approved_sha256"])
+        path = Path(path).resolve(strict=True)
+        rig_id = uuid.uuid4().hex
+        with self.connect() as db:
+            db.execute("INSERT INTO character_rigs VALUES (?,?,?,?,?,?,NULL,?,?)",
+                       (rig_id, character_id, name[:160], str(path), fingerprint(path),
+                        character["approved_sha256"], stable_json(manifest), now()))
+        return self.character_rig(rig_id)
+
+    def character_rig(self, rig_id):
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM character_rigs WHERE id=?", (rig_id,)).fetchone()
+        if not row:
+            raise KeyError("Character rig not found.")
+        item = dict(row)
+        item["manifest"] = json.loads(item.pop("manifest_json"))
+        return item
+
+    def character_rigs(self, character_id="monu_v1"):
+        with self.connect() as db:
+            rows = db.execute("SELECT id FROM character_rigs WHERE character_id=? ORDER BY created_at DESC, id",
+                              (character_id,)).fetchall()
+        return [self.character_rig(row["id"]) for row in rows]
+
+    def approve_character_rig(self, rig_id, expected_sha256):
+        rig = self.character_rig(rig_id)
+        character = self.character(rig["character_id"])
+        if not character["approved_sha256"] or character["approved_sha256"] != rig["reference_sha256"]:
+            raise ValueError("The approved character sheet changed; import a matching rig.")
+        self._require_unchanged(self.asset(character["asset_id"]), character["approved_sha256"])
+        self._require_unchanged(rig, expected_sha256)
+        with self.connect() as db:
+            db.execute("UPDATE character_rigs SET approved_sha256=? WHERE id=?", (expected_sha256, rig_id))
+        return self.character_rig(rig_id)
+
+    def require_approved_rig(self, rig_id):
+        rig = self.character_rig(rig_id)
+        character = self.character(rig["character_id"])
+        if not rig["approved_sha256"] or rig["approved_sha256"] != rig["sha256"]:
+            raise ValueError("Review and approve the layered character rig before rendering.")
+        if not character["approved_sha256"] or character["approved_sha256"] != rig["reference_sha256"]:
+            raise ValueError("The approved character sheet changed; review a matching rig.")
+        self._require_unchanged(self.asset(character["asset_id"]), character["approved_sha256"])
+        self._require_unchanged(rig, rig["approved_sha256"])
+        return rig
+
+    def shot_audio(self, project_id):
+        project = self.project(project_id)
+        revisions = {shot["id"]: shot["revision"] for shot in project["shots"]}
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT shot_audio.*,assets.name FROM shot_audio JOIN assets ON assets.id=shot_audio.asset_id
+                   WHERE shot_audio.project_id=? ORDER BY shot_audio.created_at,shot_audio.id""", (project_id,)).fetchall()
+        return [{**dict(row), "stale": revisions.get(row["shot_id"]) != row["source_revision"]} for row in rows]
+
+    def set_shot_audio(self, project_id, shot_id, asset_id, role, start_offset, duration, expected_revision=None):
+        import math
+        if role not in {"narration", "dialogue", "effect", "music"} or not math.isfinite(start_offset) or not math.isfinite(duration) or start_offset < 0 or duration <= 0:
+            raise ValueError("Choose a valid audio role, start time and duration.")
+        asset = self.asset(asset_id)
+        if asset["kind"] != "audio" or asset["purpose"] != "dialogue":
+            raise ValueError("Choose an uploaded narration or dialogue recording.")
+        self._require_unchanged(asset)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT data_json FROM shots WHERE id=? AND project_id=?", (shot_id, project_id)).fetchone()
+            if not row:
+                raise KeyError("Shot not found.")
+            shot = json.loads(row["data_json"])
+            if expected_revision is not None and shot_revision(shot) != expected_revision:
+                raise ValueError("The shot changed while the voice was generated. Review the recording before assigning it.")
+            if start_offset + duration > shot["duration"] + 0.001:
+                raise ValueError("The recording is longer than the remaining shot. Choose a shorter recording or extend the shot.")
+            db.execute(
+                """INSERT INTO shot_audio VALUES (?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(shot_id,role) DO UPDATE SET id=excluded.id,asset_id=excluded.asset_id,
+                   start_offset=excluded.start_offset,duration=excluded.duration,source_revision=excluded.source_revision,
+                   asset_sha256=excluded.asset_sha256,created_at=excluded.created_at""",
+                (uuid.uuid4().hex, project_id, shot_id, asset_id, role, start_offset, duration,
+                 shot_revision(shot), asset["sha256"], now()))
+        return self.shot_audio(project_id)
+
+    def remove_shot_audio(self, project_id, track_id):
+        with self.connect() as db:
+            changed = db.execute("DELETE FROM shot_audio WHERE id=? AND project_id=?", (track_id, project_id)).rowcount
+            if not changed:
+                raise KeyError("Audio track not found.")
+        return self.shot_audio(project_id)
+
     def projects(self):
         with self.connect() as db:
             rows = db.execute("SELECT * FROM projects ORDER BY updated_at DESC, id").fetchall()
@@ -229,6 +345,34 @@ class StudioDatabase:
         if not row:
             raise KeyError("Shot not found.")
         return shot_revision(json.loads(row["data_json"]))
+
+    def animation_plan(self, project_id, shot_id):
+        revision = self.shot_revision(project_id, shot_id)
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM animation_plans WHERE shot_id=? AND project_id=?", (shot_id, project_id)).fetchone()
+        if not row:
+            return {"plan": None, "stale": False, "source_revision": revision}
+        return {"plan": json.loads(row["data_json"]), "stale": row["source_revision"] != revision,
+                "source_revision": row["source_revision"]}
+
+    def save_animation_plan(self, project_id, shot_id, revision, plan):
+        plan = AnimationPlan.model_validate(plan)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            shot = db.execute("SELECT data_json FROM shots WHERE id=? AND project_id=?", (shot_id, project_id)).fetchone()
+            if not shot:
+                raise KeyError("Shot not found.")
+            data = json.loads(shot["data_json"])
+            if revision != shot_revision(data):
+                raise ValueError("The shot changed; review and rebuild its motion plan.")
+            if plan.shot_id != shot_id or plan.duration_seconds != data["duration"]:
+                raise ValueError("Motion plan shot and duration must match the storyboard.")
+            allowed_characters = set(data.get("character_ids", ["monu_v1"]))
+            if {c.character_id for c in plan.characters} != allowed_characters:
+                raise ValueError("Motion plan characters must match the storyboard selection.")
+            db.execute("INSERT OR REPLACE INTO animation_plans VALUES (?,?,?,?,?)",
+                       (shot_id, project_id, revision, stable_json(plan.model_dump(mode="json")), now()))
+        return self.animation_plan(project_id, shot_id)
 
     def create_project(self, data, shots):
         if not data.get("title", "").strip() or not shots:
@@ -347,6 +491,25 @@ class StudioDatabase:
                            (job_id, project_id, shot_id, request_hash, stable_json(request), estimated_cents, now(), now()))
             except sqlite3.IntegrityError as exc:
                 raise ValueError("Duplicate request blocked; use an explicit new take after review.") from exc
+        return self.job(job_id)
+
+    def import_local_clip(self, project_id, shot_id, revision, path, references):
+        """Register a user-supplied silent clip without an external provider or charge."""
+        job_id = uuid.uuid4().hex
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT data_json FROM shots WHERE id=? AND project_id=?", (shot_id, project_id)).fetchone()
+            if not row:
+                raise KeyError("Shot not found.")
+            shot = json.loads(row["data_json"])
+            if shot_revision(shot) != revision:
+                raise ValueError("The shot changed while the clip was uploaded; review and try again.")
+            request = {"provider": "local_import", "source_revision": revision, "duration": shot["duration"],
+                       "references": [{"sha256": r["sha256"], "purpose": r["purpose"]} for r in references]}
+            request_hash = hashlib.sha256(("local_import:" + job_id).encode()).hexdigest()
+            db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,'completed',NULL,0,NULL,?,NULL,?,?)",
+                       (job_id, project_id, shot_id, request_hash, stable_json(request), str(path), now(), now()))
+            db.execute("UPDATE shots SET selected_job_id=? WHERE id=? AND project_id=?", (job_id, shot_id, project_id))
         return self.job(job_id)
 
     def job(self, job_id):

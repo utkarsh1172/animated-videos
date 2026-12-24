@@ -8,9 +8,17 @@ export function Characters({ characters, assets, refresh, notify }) {
   const character = characters.find(c => c.id === selected) || characters[0];
   const reference = assets.find(a => a.id === character?.asset_id);
   const environments = assets.filter(a => a.purpose === 'environment');
+  const sprites = assets.filter(a => a.purpose === 'sprite');
   const [description, setDescription] = useState('');
   const [personality, setPersonality] = useState('');
+  const [rigs, setRigs] = useState([]);
   useEffect(() => { setDescription(character?.description || ''); setPersonality(character?.personality || ''); }, [character?.id, character?.description, character?.personality]);
+  useEffect(() => {
+    if (selected !== 'monu_v1') { setRigs([]); return; }
+    let active = true;
+    api('/characters/monu_v1/rigs').then(value => { if (active) setRigs(value); }).catch(err => { if (active) notify(err.message, true); });
+    return () => { active = false; };
+  }, [selected, character?.approved_sha256, notify]);
 
   async function upload(event, purpose) {
     const file = event.target.files?.[0];
@@ -21,7 +29,7 @@ export function Characters({ characters, assets, refresh, notify }) {
     try {
       const asset = await api('/assets', { method: 'POST', body: form });
       if (purpose === 'character') await post(`/characters/${selected}/reference`, { asset_id: asset.id });
-      await refresh(); notify(`${purpose === 'character' ? 'Character' : 'Environment'} reference added for review.`);
+      await refresh(); notify(`${purpose === 'character' ? 'Character' : purpose === 'sprite' ? 'Supporting artwork' : 'Environment'} added for review.`);
     } catch (err) { notify(err.message, true); } finally { setUploading(false); }
   }
   async function approveCharacter() {
@@ -33,9 +41,31 @@ export function Characters({ characters, assets, refresh, notify }) {
     try { await post(`/assets/${asset.id}/approve`, { sha256: asset.sha256 }); await refresh(); notify('Environment reference approved.'); }
     catch (err) { notify(err.message, true); }
   }
+  async function approveSprite(asset) {
+    try { await post(`/assets/${asset.id}/approve`, { sha256: asset.sha256 }); await refresh(); notify('Supporting artwork approved.'); }
+    catch (err) { notify(err.message, true); }
+  }
   async function saveCharacter() {
     try { await put(`/characters/${selected}`, {description, personality}); await refresh(); notify('Character notes saved. Please review the reference again.'); }
     catch (err) { notify(err.message, true); }
+  }
+  async function uploadRig(event) {
+    const file = event.target.files?.[0]; event.target.value = '';
+    if (!file) return;
+    const form = new FormData(); form.append('file', file);
+    setUploading(true);
+    try {
+      await api('/characters/monu_v1/rigs', { method: 'POST', body: form });
+      setRigs(await api('/characters/monu_v1/rigs'));
+      notify('Rig imported. Review its preview and layers before approving.');
+    } catch (err) { notify(err.message, true); } finally { setUploading(false); }
+  }
+  async function approveRig(rig) {
+    try {
+      await post(`/rigs/${rig.id}/approve`, { sha256: rig.sha256 });
+      setRigs(await api('/characters/monu_v1/rigs'));
+      notify('The reviewed rig was approved for this character sheet.');
+    } catch (err) { notify(err.message, true); }
   }
 
   return <div className="page-stack">
@@ -56,15 +86,33 @@ export function Characters({ characters, assets, refresh, notify }) {
           </div></div>
       </div>
     </div>
+    {selected === 'monu_v1' && <div className="panel environment-panel"><div className="section-title"><div><h2>Layered animation rigs</h2><p>Import artwork prepared from Monu's approved sheet, then review every layer.</p></div>
+      <label className="button secondary upload-button"><Upload size={16}/> Import rig ZIP<input type="file" accept=".zip,application/zip" onChange={uploadRig} disabled={uploading || !character?.approved_sha256}/></label></div>
+      <p className="muted">A rig is separate PNG body and face layers with joint positions. One rig covers one facing direction. <a href="/api/local-animation/rig-format" target="_blank" rel="noreferrer">Read the rig format</a>.</p>
+      {!character?.approved_sha256 && <p className="warning-text">Approve the revised Monu sheet before importing a rig.</p>}
+      {rigs.map(rig => { const matches = rig.reference_sha256 === character?.approved_sha256; const accepted = matches && rig.approved_sha256 === rig.sha256;
+        return <div className="rig-review" key={rig.id}><div className="rig-summary">
+          <img src={`/api/rigs/${rig.id}/preview`} alt={`${rig.name} assembled neutral pose`} />
+          <div><strong>{rig.name}</strong><small>{rig.manifest.facing} facing · {Object.keys(rig.manifest.layers).length} layers</small><small>{accepted ? 'Approved for current sheet' : matches ? 'Awaiting rig review' : 'Sheet changed; import a matching rig'}</small>
+          <button className="button secondary" disabled={!matches || accepted || uploading} onClick={() => approveRig(rig)}><Check size={15}/> {accepted ? 'Rig approved' : 'Approve these rig layers'}</button></div></div>
+          <details><summary>Inspect all rig layers</summary><div className="rig-layer-grid">{Object.keys(rig.manifest.layers).map(name => <figure key={name}>
+            <img loading="lazy" src={`/api/rigs/${rig.id}/layers/${name}`} alt={name.replaceAll('_', ' ')}/><figcaption>{name.replaceAll('_', ' ')}</figcaption>
+          </figure>)}</div></details>
+        </div>;
+      })}
+    </div>}
     <div className="panel environment-panel"><div className="section-title"><div><h2>Environment references</h2><p>Review a painted location before using it in a shot.</p></div><label className="button secondary upload-button"><Plus size={16} /> Add environment<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={e => upload(e, 'environment')} disabled={uploading} /></label></div>
       {environments.length ? <div className="asset-grid">{environments.map(asset => <div className="asset-item" key={asset.id}><img src={`/api/assets/${asset.id}/file`} alt={asset.name}/><div><strong>{asset.name}</strong><span className={`tiny-state ${asset.approved ? 'good' : ''}`}>{asset.approved ? 'Approved' : 'Needs review'}</span></div><button className="text-button" disabled={!!asset.approved} onClick={() => approveEnvironment(asset)}>{asset.approved ? 'Approved' : 'Approve reference'}</button></div>)}</div> : <div className="empty-line">No environment reference has been uploaded yet.</div>}
+    </div>
+    <div className="panel environment-panel"><div className="section-title"><div><h2>Supporting animation artwork</h2><p>For the sparrow, provide transparent body, left-wing and right-wing PNGs on matching canvases.</p></div><label className="button secondary upload-button"><Plus size={16}/> Add PNG layer<input type="file" accept="image/png" onChange={e => upload(e, 'sprite')} disabled={uploading}/></label></div>
+      {sprites.length ? <div className="asset-grid">{sprites.map(asset => <div className="asset-item rig-sprite" key={asset.id}><img src={`/api/assets/${asset.id}/file`} alt={asset.name}/><div><strong>{asset.name}</strong><span className={`tiny-state ${asset.approved ? 'good' : ''}`}>{asset.approved ? 'Approved' : 'Needs review'}</span></div><button className="text-button" disabled={!!asset.approved} onClick={() => approveSprite(asset)}>{asset.approved ? 'Approved' : 'Approve layer'}</button></div>)}</div> : <div className="empty-line">No supporting animation layers have been uploaded.</div>}
     </div>
   </div>;
 }
 
 export function Story({ onCreated, health, notify }) {
-  const [form, setForm] = useState({ title: '', idea: '', genre: 'Adventure', language: 'Hindi', audience: 'Family', duration: 30, ratio: '16:9', confirm_text_submission: false });
-  const [localModel, setLocalModel] = useState('qwen2.5:3b');
+  const [form, setForm] = useState({ title: '', idea: '', genre: 'Adventure', language: 'Hindi', audience: 'Family', duration: 30, ratio: '16:9', fps: 24, confirm_text_submission: false });
+  const [localModel, setLocalModel] = useState('qwen2.5:1.5b');
   const [busy, setBusy] = useState(false);
   const field = key => ({ value: form[key], onChange: e => setForm({ ...form, [key]: e.target.value }) });
   async function create(provider) {
@@ -81,9 +129,11 @@ export function Story({ onCreated, health, notify }) {
       <div className="form-grid"><label>Story title<input placeholder="Give your story a title" {...field('title')} /></label><label>Genre<select {...field('genre')}>{['Comedy','Adventure','Mystery','Emotional','Friendship','Fantasy','Family'].map(x => <option key={x}>{x}</option>)}</select></label></div>
       <label>Story idea<textarea rows="5" placeholder="What happens in this episode?" {...field('idea')} /></label>
       <div className="form-grid three"><label>Target duration <span className="muted">seconds</span><input type="number" min="4" max="900" {...field('duration')} /></label><label>Language<input {...field('language')} /></label><label>Canvas<select {...field('ratio')}><option>16:9</option><option>9:16</option></select></label></div>
-      <label>Local Ollama model<select value={localModel} onChange={e => setLocalModel(e.target.value)}><option value="qwen2.5:3b">Qwen 2.5 · 3B</option><option value="qwen2.5:7b">Qwen 2.5 · 7B</option><option value="llama3.2:3b">Llama 3.2 · 3B</option><option value="llama3.2:1b">Llama 3.2 · 1B</option></select></label>
+      <label>Frame rate<select value={form.fps} onChange={e => setForm({ ...form, fps: Number(e.target.value) })}><option value={24}>24 fps</option><option value={30}>30 fps</option></select></label>
+      <label>Local Ollama model<select value={localModel} onChange={e => setLocalModel(e.target.value)}><option value="qwen2.5:1.5b">Qwen 2.5 · 1.5B · Apache 2.0</option><option value="qwen2.5:3b">Qwen 2.5 · 3B · research</option><option value="qwen2.5:7b">Qwen 2.5 · 7B · Apache 2.0</option><option value="llama3.2:3b">Llama 3.2 · 3B</option><option value="llama3.2:1b">Llama 3.2 · 1B</option></select></label>
+      {localModel === 'qwen2.5:3b' && <p className="warning-text">Qwen 2.5 3B is licensed for research and evaluation. Commercial use requires a separate license. <a href="https://ollama.com/library/qwen2.5:3b/blobs/b5c0e5cf74cf" target="_blank" rel="noreferrer">Read the license</a>.</p>}
       <div className="action-row"><button className="button primary" disabled={busy || !form.title.trim() || !form.idea.trim()} onClick={() => create('draft')}><Plus size={16}/> Create local draft</button><button className="button secondary" disabled={busy || !form.title.trim() || !form.idea.trim() || Number(form.duration) < 4 || Number(form.duration) > 120} onClick={() => create('ollama')}><Sparkles size={16}/> Generate with local Ollama</button></div>
-      <small className="muted">Ollama must be running with the selected model already installed. The studio never downloads models. Local generation supports 4–120 seconds at a time.</small>
+      <small className="muted">Ollama must be running with the selected model already installed. The studio never downloads models. Local generation supports 4–120 seconds at a time; review and edit the Hindi dialogue.</small>
       <label className="check-line"><input type="checkbox" checked={form.confirm_text_submission} onChange={e => setForm({ ...form, confirm_text_submission: e.target.checked })} /> I understand the story brief will be sent to Gemini and may incur provider charges.</label>
       <button className="button secondary" disabled={busy || !health?.gemini_configured || !form.confirm_text_submission || !form.title.trim() || !form.idea.trim()} onClick={() => create('gemini')}><Sparkles size={16}/> Generate with Gemini</button>
       <small className="muted">A local draft is an editable shot outline. Gemini requires an API key and your confirmation.</small>
